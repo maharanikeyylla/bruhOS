@@ -117,3 +117,47 @@ def test_joint_chunk_rejected_by_runtime_not_executed():
 
 def test_fenced_json_parses():
     assert len(parse_plan("```json\n" + json.dumps(PLAN_JSON) + "\n```")) == 5
+
+
+def _chat_with(choice):
+    def transport(url, headers, body, timeout):
+        return json.dumps({"choices": [choice]}).encode()
+    return transport
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "max_tokens", "content_filter", "tool_calls", "function_call"])
+def test_incomplete_finish_reason_is_rejected_not_executed(finish_reason):
+    # A valid-JSON fragment cut off by the server must not run as a complete plan.
+    choice = {"finish_reason": finish_reason, "message": {"content": json.dumps(PLAN_JSON)}}
+    brain = OpenAICompatPlanner(base_url="https://x/v1", api_key="k", transport=_chat_with(choice))
+    ep, body = _run(brain)
+    assert not ep.success and ep.steps[0].kind == "rejected"
+    assert finish_reason in ep.end_reason
+    assert body.world.events == []
+
+
+def test_incomplete_finish_reason_rejected_for_vision_brains_too():
+    # Qwen-VL (and LFM3-Omni) inherit _complete, so the guard covers them as well.
+    choice = {"finish_reason": "length", "message": {"content": json.dumps(PLAN_JSON)}}
+    ep, body = _run(QwenVLPlanner(transport=_chat_with(choice)))
+    assert not ep.success and ep.steps[0].kind == "rejected" and body.world.events == []
+
+
+@pytest.mark.parametrize("finish_reason", ["stop", None])
+def test_complete_finish_reason_still_parses(finish_reason):
+    choice = {"message": {"content": json.dumps(PLAN_JSON)}}
+    if finish_reason is not None:
+        choice["finish_reason"] = finish_reason
+    brain = OpenAICompatPlanner(base_url="https://x/v1", api_key="k", transport=_chat_with(choice))
+    ep, body = _run(brain)
+    assert ep.success, ep.end_reason
+    assert "in_box:red_block" in body.world.events
+
+
+def test_refusal_is_named_not_misparsed():
+    choice = {"finish_reason": "stop", "message": {"content": None, "refusal": "I cannot help with that."}}
+    brain = OpenAICompatPlanner(base_url="https://x/v1", api_key="k", transport=_chat_with(choice))
+    with pytest.raises(ValueError, match="refused"):
+        brain.plan("Wave.", SimBody().observe(), [])
+    ep, body = _run(OpenAICompatPlanner(base_url="https://x/v1", api_key="k", transport=_chat_with(choice)))
+    assert not ep.success and "refused" in ep.end_reason and body.world.events == []
